@@ -3,7 +3,7 @@ package prometheus
 // Description - Assert GPU Information
 
 import (
-	// "fmt"
+	"fmt"
 	"testing"
 	"time"
 
@@ -50,25 +50,15 @@ func TestGPUInfo(t *testing.T) {
 
 			////////////////////////////////////////////////////////////////////////////
 			// GPU Info
-			// avg(avg_over_time(DCGM_FI_DEV_DEC_UTIL
-			//     container!="", %s}[%s]))
+			// avg(<avg_over_time of the decoder metric under either name>)
 			// by
-			// (container, pod, namespace, device, modelName, UUID, %s)
+			// (container, pod, namespace, device, modelName, UUID)
+			// See prometheus.DCGMDecoderAvgOverTime.
 			////////////////////////////////////////////////////////////////////////////
 			client := prometheus.NewClient()
-			promInput := prometheus.PrometheusInput{
-				Metric: "DCGM_FI_DEV_DEC_UTIL",
-			}
-			ignoreFilters := map[string][]string{
-				"container": {""},
-			}
-			promInput.Function = []string{"avg_over_time", "avg"}
-			promInput.QueryWindow = tc.window
-			promInput.IgnoreFilters = ignoreFilters
-			promInput.AggregateBy = []string{"container", "pod", "namespace", "device", "modelName", "UUID"}
-			promInput.Time = &endTime
+			promQuery := fmt.Sprintf(`avg(%s) by (container, pod, namespace, device, modelName, UUID)`, prometheus.DCGMDecoderAvgOverTime(`{container!=""}`, tc.window))
 
-			promResponse, err := client.RunPromQLQuery(promInput, t)
+			promResponse, err := client.RunRawPromQLQuery(promQuery, &endTime, t)
 			// Do we need container_name and pod_name
 			if err != nil {
 				t.Fatalf("Error while calling Prometheus API %v", err)
@@ -119,6 +109,10 @@ func TestGPUInfo(t *testing.T) {
 					ModelName: allocationResponseItem.GPUAllocation.GPUModel,
 					UUID:      allocationResponseItem.GPUAllocation.GPUUUID,
 				}
+			}
+
+			if len(podPromGPUMap) == 0 && len(podAllocGPUMap) == 0 {
+				t.Skipf("No DCGM series in Prometheus and no GPU containers in /allocation for window %s", tc.window)
 			}
 
 			// Optionally print the missing containers, How about a verbose flag?

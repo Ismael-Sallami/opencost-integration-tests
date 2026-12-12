@@ -3,7 +3,7 @@ package prometheus
 // Description - Checks for Ram Byte Hours from prometheus and /allocation are the same
 
 import (
-	// "fmt"
+	"fmt"
 	"testing"
 	"time"
 
@@ -49,26 +49,17 @@ func TestGPUMax(t *testing.T) {
 			////////////////////////////////////////////////////////////////////////////
 			// GPUMaxUsage Calculation
 
-			// max(max_over_time(DCGM_FI_PROF_GR_ENGINE_ACTIVE{container!=""}[%s])) by (container, pod, namespace, %s)`
+			// max(<highest value of the GR engine metric under both names>) by (container, pod, namespace)
+			// See prometheus.DCGMMaxOverTime.
 			////////////////////////////////////////////////////////////////////////////
 
 			queryEnd := time.Now().UTC().Truncate(time.Hour).Add(time.Hour)
 			endTime := queryEnd.Unix()
 			// Collect Namespace results from Prometheus
 			client := prometheus.NewClient()
-			promInput := prometheus.PrometheusInput{
-				Metric: "DCGM_FI_PROF_GR_ENGINE_ACTIVE",
-			}
-			ignoreFilters := map[string][]string{
-				"container": {""},
-			}
-			promInput.Function = []string{"max_over_time", "max"}
-			promInput.QueryWindow = tc.window
-			promInput.IgnoreFilters = ignoreFilters
-			promInput.AggregateBy = []string{"container", "pod", "namespace"}
-			promInput.Time = &endTime
+			promQuery := fmt.Sprintf(`max(%s) by (container, pod, namespace)`, prometheus.DCGMMaxOverTime(`{container!=""}`, tc.window))
 
-			promResponse, err := client.RunPromQLQuery(promInput, t)
+			promResponse, err := client.RunRawPromQLQuery(promQuery, &endTime, t)
 			// Do we need container_name and pod_name
 			if err != nil {
 				t.Fatalf("Error while calling Prometheus API %v", err)
@@ -135,6 +126,17 @@ func TestGPUMax(t *testing.T) {
 			// 		t.Logf("GPUUsageMax[Pass]: ~ %v", gpuMaxUsageValues.PrometheusUsageMax)
 			// 	}
 			// }
+
+			allocationHasGPUUsage := false
+			for _, allocationResponseItem := range apiResponse.Data[0] {
+				if allocationResponseItem.RawAllocationsOnly.GPUUsageMax > 0 {
+					allocationHasGPUUsage = true
+					break
+				}
+			}
+			if len(promResponse.Data.Result) == 0 && !allocationHasGPUUsage {
+				t.Skipf("No DCGM series in Prometheus and no GPU usage in /allocation for window %s", tc.window)
+			}
 
 			gpuUsageMaxNamespaceMap := make(map[string]*GPUUsageMaxAggregate)
 			for _, gpuMaxUsageValues := range gpuUsageMaxPodMap {

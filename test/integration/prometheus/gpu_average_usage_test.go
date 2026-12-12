@@ -3,7 +3,7 @@ package prometheus
 // Description - Checks for GPU Average Usage from prometheus and /allocation are the same
 
 import (
-	// "fmt"
+	"fmt"
 	"testing"
 	"time"
 
@@ -110,22 +110,13 @@ func TestGPUAvgUsage(t *testing.T) {
 			////////////////////////////////////////////////////////////////////////////
 			// GPUAvgUsage Calculation
 
-			// avg(avg_over_time(DCGM_FI_PROF_GR_ENGINE_ACTIVE{container!=""}[%s])) by (container, pod, namespace, %s)
+			// avg(<average of the GR engine metric under both names>) by (container, pod, namespace)
+			// See prometheus.DCGMAvgOverTime.
 			////////////////////////////////////////////////////////////////////////////
 
-			promInput := prometheus.PrometheusInput{
-				Metric: "DCGM_FI_PROF_GR_ENGINE_ACTIVE",
-			}
-			ignoreFilters := map[string][]string{
-				"container": {""},
-			}
-			promInput.Function = []string{"avg_over_time", "avg"}
-			promInput.QueryWindow = windowRange
-			promInput.IgnoreFilters = ignoreFilters
-			promInput.AggregateBy = []string{"container", "pod", "namespace"}
-			promInput.Time = &endTime
+			promQuery := fmt.Sprintf(`avg(%s) by (container, pod, namespace)`, prometheus.DCGMAvgOverTime(`{container!=""}`, windowRange))
 
-			promResponse, err := client.RunPromQLQuery(promInput, t)
+			promResponse, err := client.RunRawPromQLQuery(promQuery, &endTime, t)
 			// Do we need container_name and pod_name
 			if err != nil {
 				t.Fatalf("Error while calling Prometheus API %v", err)
@@ -191,6 +182,10 @@ func TestGPUAvgUsage(t *testing.T) {
 				GPUUsageAvgPod.AllocationUsageAvg += allocationResponseItem.GPUAllocation.GPUUsageAverage
 			}
 
+			if len(promResponse.Data.Result) == 0 && !allocationHasGPUUsage(apiResponse.Data[0], gpuAverageUsageNegligibleUsage) {
+				t.Skipf("No DCGM series in Prometheus and no GPU usage in /allocation for window %s", tc.window)
+			}
+
 			seenUsage := false
 			t.Logf("\nAvg Values for Namespaces.\n")
 			// Windows are not accurate for prometheus and allocation
@@ -213,4 +208,13 @@ func TestGPUAvgUsage(t *testing.T) {
 			}
 		})
 	}
+}
+
+func allocationHasGPUUsage(allocations map[string]api.AllocationResponseItem, negligible float64) bool {
+	for _, allocation := range allocations {
+		if allocation.GPUAllocation.GPUUsageAverage >= negligible {
+			return true
+		}
+	}
+	return false
 }
