@@ -190,11 +190,12 @@ func TestGPUAvgUsage(t *testing.T) {
 			t.Logf("\nAvg Values for Namespaces.\n")
 			// Windows are not accurate for prometheus and allocation
 			for namespace, GPUAvgUsageValues := range GPUUsageAvgNamespaceMap {
-				if GPUAvgUsageValues.AllocationUsageAvg < gpuAverageUsageNegligibleUsage {
+				// Skip a namespace only when both sides are negligible, so that GPU
+				// usage reported by Prometheus but missing from /allocation fails.
+				if GPUAvgUsageValues.AllocationUsageAvg < gpuAverageUsageNegligibleUsage && GPUAvgUsageValues.PrometheusUsageAvg < gpuAverageUsageNegligibleUsage {
 					continue
-				} else {
-					seenUsage = true
 				}
+				seenUsage = true
 				t.Logf("Namespace %s", namespace)
 				withinRange, diff_percent := utils.AreWithinPercentage(GPUAvgUsageValues.PrometheusUsageAvg, GPUAvgUsageValues.AllocationUsageAvg, gpuAverageUsageTolerance)
 				if !withinRange {

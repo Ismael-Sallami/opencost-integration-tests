@@ -3,6 +3,7 @@ package prometheus
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 	"testing"
 )
@@ -73,8 +74,14 @@ func (c *Client) RunRawPromQLQuery(query string, queryTime *int64, t *testing.T)
 	}
 	defer promResp.Body.Close()
 
+	if promResp.StatusCode != http.StatusOK {
+		return promData, fmt.Errorf("failed to query Prometheus: HTTP %d", promResp.StatusCode)
+	}
 	if err := json.NewDecoder(promResp.Body).Decode(&promData); err != nil {
 		return promData, fmt.Errorf("failed to query Prometheus: %v", err)
+	}
+	if promData.Status != "success" {
+		return promData, fmt.Errorf("failed to query Prometheus: status %q", promData.Status)
 	}
 	return promData, nil
 }
