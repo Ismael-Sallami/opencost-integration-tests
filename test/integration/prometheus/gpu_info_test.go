@@ -4,12 +4,72 @@ package prometheus
 
 import (
 	"fmt"
+	"sort"
 	"testing"
 	"time"
 
 	"github.com/opencost/opencost-integration-tests/pkg/api"
 	"github.com/opencost/opencost-integration-tests/pkg/prometheus"
 )
+
+// gpuInfo is one GPU seen for a container, either a DCGM series in
+// Prometheus or an entry in /allocation.
+type gpuInfo struct {
+	Namespace string
+	Pod       string
+	Container string
+	Device    string
+	ModelName string
+	UUID      string
+}
+
+func (g gpuInfo) key() string {
+	return g.Namespace + "/" + g.Pod + "/" + g.Container
+}
+
+// compareGPUInfo checks that Prometheus and /allocation report the same
+// containers, keyed by namespace, pod and container, and that the GPU in
+// each allocation is one of the devices Prometheus saw for that container,
+// with the same model. A container can have several DCGM series (one per
+// GPU), so the Prometheus side keeps every device instead of the last row.
+// It returns one message per problem, sorted so the output is stable.
+func compareGPUInfo(promGPUs, allocGPUs []gpuInfo) []string {
+	promByContainer := make(map[string]map[string]gpuInfo)
+	for _, g := range promGPUs {
+		if promByContainer[g.key()] == nil {
+			promByContainer[g.key()] = make(map[string]gpuInfo)
+		}
+		promByContainer[g.key()][g.UUID] = g
+	}
+	allocByContainer := make(map[string]gpuInfo)
+	for _, g := range allocGPUs {
+		allocByContainer[g.key()] = g
+	}
+
+	var problems []string
+	for key := range promByContainer {
+		if _, ok := allocByContainer[key]; !ok {
+			problems = append(problems, fmt.Sprintf("container %s is in Prometheus but not in /allocation", key))
+		}
+	}
+	for key, alloc := range allocByContainer {
+		devices, ok := promByContainer[key]
+		if !ok {
+			problems = append(problems, fmt.Sprintf("container %s is in /allocation but not in Prometheus", key))
+			continue
+		}
+		device, ok := devices[alloc.UUID]
+		if !ok {
+			problems = append(problems, fmt.Sprintf("container %s: /allocation UUID %s is not among its Prometheus devices", key, alloc.UUID))
+			continue
+		}
+		if device.ModelName != alloc.ModelName {
+			problems = append(problems, fmt.Sprintf("container %s: Prometheus model %s != /allocation model %s", key, device.ModelName, alloc.ModelName))
+		}
+	}
+	sort.Strings(problems)
+	return problems
+}
 
 func TestGPUInfo(t *testing.T) {
 	apiObj := api.NewAPI()
@@ -23,7 +83,7 @@ func TestGPUInfo(t *testing.T) {
 		{
 			name:       "Yesterday",
 			window:     "24h",
-			aggregate:  "pod,container",
+			aggregate:  "namespace,pod,container",
 			accumulate: "false",
 		},
 	}
@@ -33,17 +93,7 @@ func TestGPUInfo(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 
-			type PodGPUData struct {
-				Pod       string
-				Namespace string
-				Device    string
-				ModelName string
-				UUID      string
-				// PCIBusID  			string
-				// DCGMFIDriverVersion string
-			}
-			// To store GPU Specific Information
-			podPromGPUMap := make(map[string]*PodGPUData)
+			client := prometheus.NewClient()
 
 			queryEnd := time.Now().UTC().Truncate(time.Hour).Add(time.Hour)
 			endTime := queryEnd.Unix()
@@ -55,24 +105,23 @@ func TestGPUInfo(t *testing.T) {
 			// (container, pod, namespace, device, modelName, UUID)
 			// See prometheus.DCGMDecoderAvgOverTime.
 			////////////////////////////////////////////////////////////////////////////
-			client := prometheus.NewClient()
 			promQuery := fmt.Sprintf(`avg(%s) by (container, pod, namespace, device, modelName, UUID)`, prometheus.DCGMDecoderAvgOverTime(`{container!=""}`, tc.window))
 
 			promResponse, err := client.RunRawPromQLQuery(promQuery, &endTime, t)
-			// Do we need container_name and pod_name
 			if err != nil {
 				t.Fatalf("Error while calling Prometheus API %v", err)
 			}
 
+			var promGPUs []gpuInfo
 			for _, promResponseItem := range promResponse.Data.Result {
-
-				podPromGPUMap[promResponseItem.Metric.Container] = &PodGPUData{
-					Pod:       promResponseItem.Metric.Pod,
+				promGPUs = append(promGPUs, gpuInfo{
 					Namespace: promResponseItem.Metric.Namespace,
+					Pod:       promResponseItem.Metric.Pod,
+					Container: promResponseItem.Metric.Container,
 					Device:    promResponseItem.Metric.Device,
 					ModelName: promResponseItem.Metric.ModelName,
 					UUID:      promResponseItem.Metric.UUID,
-				}
+				})
 			}
 
 			/////////////////////////////////////////////
@@ -92,7 +141,7 @@ func TestGPUInfo(t *testing.T) {
 				t.Errorf("API returned non-200 code")
 			}
 
-			podAllocGPUMap := make(map[string]*PodGPUData)
+			var allocGPUs []gpuInfo
 			for _, allocationResponseItem := range apiResponse.Data[0] {
 				_, ok := allocationResponseItem.Properties.Labels["nvidia_com_gpu_count"]
 				if !ok {
@@ -102,44 +151,22 @@ func TestGPUInfo(t *testing.T) {
 				if allocationResponseItem.GPUAllocation.GPUDevice == "" {
 					continue
 				}
-				podAllocGPUMap[allocationResponseItem.Properties.Container] = &PodGPUData{
-					Pod:       allocationResponseItem.Properties.Pod,
+				allocGPUs = append(allocGPUs, gpuInfo{
 					Namespace: allocationResponseItem.Properties.Namespace,
+					Pod:       allocationResponseItem.Properties.Pod,
+					Container: allocationResponseItem.Properties.Container,
 					Device:    allocationResponseItem.GPUAllocation.GPUDevice,
 					ModelName: allocationResponseItem.GPUAllocation.GPUModel,
 					UUID:      allocationResponseItem.GPUAllocation.GPUUUID,
-				}
+				})
 			}
 
-			if len(podPromGPUMap) == 0 && len(podAllocGPUMap) == 0 {
+			if len(promGPUs) == 0 && len(allocGPUs) == 0 {
 				t.Skipf("No DCGM series in Prometheus and no GPU containers in /allocation for window %s", tc.window)
 			}
 
-			// Optionally print the missing containers, How about a verbose flag?
-			if len(podPromGPUMap) != len(podAllocGPUMap) {
-				t.Errorf("Prometheus GPU Containers:\n%v\nAllocation GPU Containers:\n%v", podPromGPUMap, podAllocGPUMap)
-				t.Fatalf("Number of Containers from Prometheus (%d) and Allocation (%d) don't match.", len(podPromGPUMap), len(podAllocGPUMap))
-			}
-
-			for container, containerPromGPUInfo := range podPromGPUMap {
-				containerAllocGPUInfo, ok := podAllocGPUMap[container]
-				if !ok {
-					t.Fatalf("Container %s is present in Prometheus result but not in Allocation", container)
-				}
-				// Device Name will not Match "nvidia0" vs "nvidia"
-				t.Logf("Container %s", container)
-				t.Logf("Pod %s", containerPromGPUInfo.Pod)
-				t.Logf("Namespace %s", containerPromGPUInfo.Namespace)
-				if containerAllocGPUInfo.ModelName != containerPromGPUInfo.ModelName {
-					t.Errorf("  - [Fail] Prom ModelName %s != Alloc ModelName %s", containerPromGPUInfo.ModelName, containerAllocGPUInfo.ModelName)
-				} else {
-					t.Logf("  - [Pass] ModelName: %s", containerPromGPUInfo.ModelName)
-				}
-				if containerAllocGPUInfo.UUID != containerPromGPUInfo.UUID {
-					t.Errorf("  - [Fail] Prom UUID %s != Alloc UUID %s", containerPromGPUInfo.UUID, containerAllocGPUInfo.UUID)
-				} else {
-					t.Logf("  - [Pass] UUID: %s", containerPromGPUInfo.UUID)
-				}
+			for _, problem := range compareGPUInfo(promGPUs, allocGPUs) {
+				t.Errorf("  - [Fail] %s", problem)
 			}
 		})
 	}
